@@ -1,0 +1,19 @@
+[Unit]
+Description=Blink bridge (Blink session + live-view relay for MediaMTX)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=blink-bridge
+ExecStart=/opt/blink-bridge/.venv/bin/python /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json serve
+Restart=on-failure
+# Do not hammer Blink if the saved login stopped working.
+RestartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/blink-bridge
+
+[Install]
+WantedBy=multi-user.target

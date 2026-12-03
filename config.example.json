@@ -1,0 +1,6 @@
+{
+  "state_dir": "/var/lib/blink-bridge",
+  "session_seconds": 60,
+  "onvif_user": "nvr",
+  "onvif_password": "CHANGE_ME"
+}

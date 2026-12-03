@@ -1,0 +1,16 @@
+[Unit]
+Description=Blink bridge ONVIF (virtual ONVIF cameras for NVRs)
+After=network-online.target
+
+[Service]
+User=blink-bridge
+ExecStart=/usr/bin/python3 /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json onvif
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
