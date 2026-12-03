@@ -1,4 +1,4 @@
-# blink-bridge
+# blink2rtsp
 
 Blink cameras as **RTSP** (plus HLS / WebRTC / SRT) and **ONVIF** streams for NVRs, Frigate, VLC and the like.
 It talks to Blink directly. There is **no separate Blink Live View Proxy**, no proxy token and no HTTP API.
