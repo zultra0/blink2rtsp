@@ -1,0 +1,20 @@
+[Unit]
+Description=Blink bridge web UI (settings page)
+After=network-online.target
+
+[Service]
+User=blink-bridge
+# Lets the page show recent logs.
+SupplementaryGroups=systemd-journal
+ExecStart=/opt/blink-bridge/.venv/bin/python /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json webui
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The page edits config.json, and nothing else outside its own state.
+ReadWritePaths=/etc/blink-bridge
+
+[Install]
+WantedBy=multi-user.target

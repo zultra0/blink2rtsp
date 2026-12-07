@@ -1,0 +1,14 @@
+[Unit]
+Description=MediaMTX (RTSP/HLS/WebRTC/SRT server for Blink streams)
+After=network-online.target blink-bridge.service
+Wants=network-online.target
+
+[Service]
+User=blink-bridge
+ExecStart=/usr/local/bin/mediamtx /etc/blink-bridge/mediamtx.yml
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

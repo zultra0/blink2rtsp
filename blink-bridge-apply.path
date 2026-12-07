@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the blink-bridge config for changes
+
+[Path]
+PathChanged=/etc/blink-bridge/config.json
+Unit=blink-bridge-apply.service
+
+[Install]
+WantedBy=multi-user.target

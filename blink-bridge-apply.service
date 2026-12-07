@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply blink-bridge settings (regenerate the MediaMTX config and restart the services)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/blink-bridge/.venv/bin/python /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json mediamtx -o /etc/blink-bridge/mediamtx.yml
+# try-restart only touches services that are already running; a missing one is not an error.
+ExecStartPost=-/bin/systemctl try-restart mediamtx.service
+ExecStartPost=-/bin/systemctl try-restart blink-bridge.service
+ExecStartPost=-/bin/systemctl try-restart blink-bridge-onvif.service

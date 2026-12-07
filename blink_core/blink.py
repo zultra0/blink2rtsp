@@ -1,0 +1,903 @@
+"""BlinkPy client and direct IMMI live-view bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import ssl
+import sys
+import urllib.parse
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from aiohttp import ClientSession
+from blinkpy import api as blink_api
+from blinkpy.auth import Auth, BlinkTwoFARequiredError
+from blinkpy.blinkpy import Blink
+from blinkpy.livestream import BlinkLiveStream
+
+from .config import create_client_session, load_json_file, resolve_path, save_json_file
+from .auth_flow import AuthFlowError
+from .constants import (
+    IMMI_AUDIO_CONFIG_SEQUENCE,
+    IMMI_DATA_FLAG_ACCESSORY_MESSAGE,
+    IMMI_DATA_FLAG_AUDIO,
+    IMMI_DATA_FLAG_AUDIO_CONFIG,
+    IMMI_DATA_FLAG_INLINE_LV_CMD,
+    IMMI_DATA_FLAG_SESSION_LV_CMD,
+    IMMI_HEADER_BYTES,
+    LIVEVIEW_ACCESSORY_LIGHTS_OFF,
+    LIVEVIEW_ACCESSORY_LIGHTS_ON,
+    LIVEVIEW_INLINE_COMMAND_LIGHTS_OFF,
+    LIVEVIEW_INLINE_COMMAND_LIGHTS_ON,
+    LIVEVIEW_SESSION_COMMAND_START_AUDIO,
+    LIVEVIEW_SESSION_COMMAND_STOP_AUDIO,
+    LOGGER_NAME,
+    MAX_IMMI_PAYLOAD_BYTES,
+)
+from .rtsp import BlinkRtspLiveStream
+from .tsguard import DEFAULT_AUDIO_WAIT_SECONDS, AudioGuard, audio_wait_from_config
+from .util import normalize_slug, redact_liveview_response
+
+LOGGER = logging.getLogger(LOGGER_NAME)
+
+def plan_2fa_code(
+    pin: str | None, env_value: str, *, interactive: bool
+) -> tuple[str, str | None]:
+    """Decide how to obtain a 2FA code, and whether a stale one was ignored.
+
+    Blink issues a code only *after* a sign-in has begun, so any value present
+    before that belongs to an earlier attempt. Nothing clears those values once
+    used: an add-on option stays filled in, and a systemd EnvironmentFile keeps
+    its BLINK_2FA_CODE across every restart. Submitting one fails the login and
+    leaves the user stuck, because the code they were just texted is never
+    asked for.
+
+    So a start-time code is never submitted. Returns the action to take:
+
+        "prompt"  a human is at a terminal and can answer during the challenge
+        "wait"    poll the live sources until a code arrives
+
+    plus a warning naming the stale source, so an ignored value is visible
+    rather than mysterious.
+    """
+    sources = []
+    if pin:
+        sources.append("--pin")
+    if env_value:
+        sources.append("the 2FA environment variable")
+
+    warning = None
+    if sources:
+        warning = (
+            f"Ignoring the code supplied through {' and '.join(sources)}: Blink "
+            "only issues a code after sign-in begins, so a value present "
+            "beforehand is from an earlier attempt and cannot be accepted. "
+            "Waiting for a fresh one instead — clear that value to silence this."
+        )
+
+    return ("prompt" if interactive else "wait"), warning
+
+def _discard_bad_hardware_id(login_data: dict[str, Any]) -> None:
+    """Drop a cached hardware_id that Blink will reject before login runs.
+
+    Blink fronts /oauth/v2/authorize with Cloudflare, which answers a
+    non-UUID hardware_id with a bare HTTP 406 before the request reaches the
+    application. A stored value like "Home Assistant" therefore fails every
+    login with nothing in the response to say why, and it reads as a wrong
+    password. Verified 2026-08-19: that value 406s while fresh UUIDs get 302.
+
+    Dropping the key here lets blinkpy mint a fresh UUID in Auth.__init__,
+    which is then saved back through the auth-file callback. The cost is one
+    extra 2FA prompt, against a login that could not have succeeded at all.
+    """
+    current = login_data.get("hardware_id")
+    if current is None:
+        return
+    try:
+        uuid.UUID(str(current))
+    except (AttributeError, TypeError, ValueError):
+        LOGGER.warning(
+            "Ignoring cached hardware_id %r: Blink rejects a non-UUID value "
+            "with HTTP 406 before login is even attempted. A new one will be "
+            "generated, so expect a 2FA prompt.",
+            current,
+        )
+        login_data.pop("hardware_id", None)
+
+def camera_ptt_supported(
+    camera: Any, config: dict[str, Any], slug: str | None = None
+) -> bool:
+    """Return whether experimental push-to-talk should be offered."""
+    force_enabled_slugs = {
+        normalize_slug(str(item))
+        for item in config.get("ptt_force_enabled_slugs", [])
+    }
+    if slug and normalize_slug(slug) in force_enabled_slugs:
+        return True
+
+    camera_type = str(getattr(camera, "camera_type", "") or "").casefold()
+    product_type = str(getattr(camera, "product_type", "") or "").casefold()
+    disabled_camera_types = {
+        str(item).casefold()
+        for item in config.get("ptt_disabled_camera_types", [])
+    }
+    disabled_product_types = {
+        str(item).casefold()
+        for item in config.get("ptt_disabled_product_types", [])
+    }
+    return (
+        camera_type not in disabled_camera_types
+        and product_type not in disabled_product_types
+    )
+
+class TokenAwareBlinkLiveStream(BlinkLiveStream):
+    """BlinkPy stream with local protocol fixes for Blink IMMI live view."""
+
+    def __init__(
+        self,
+        camera: Any,
+        response: dict[str, Any],
+        send_token: bool,
+        audio_wait_seconds: float = DEFAULT_AUDIO_WAIT_SECONDS,
+    ):
+        super().__init__(camera, response)
+        self.liveview_token = response.get("liveview_token", "") if send_token else ""
+        self._write_lock = asyncio.Lock()
+        # Every consumer of this stream, from the browser's player to ffmpeg,
+        # believes what the camera announces about its audio. See tsguard.py.
+        self._audio_guard = AudioGuard(
+            str(getattr(camera, "name", "") or ""), audio_wait_seconds
+        )
+        # What the camera last said about its lamp on the accessory channel,
+        # None until it has said anything. A Wired Floodlight reports as the
+        # session opens; a camera without a lamp never does.
+        self.flood_light: bool | None = None
+
+    @staticmethod
+    def _add_fixed_string(buffer: bytearray, value: str | None, length: int) -> None:
+        payload = (value or "").encode("utf-8")[:length].ljust(length, b"\x00")
+        buffer.extend(len(payload).to_bytes(4, byteorder="big"))
+        buffer.extend(payload)
+
+    def get_auth_header(self) -> bytearray:
+        auth_header = bytearray([0x00, 0x00, 0x00, 0x28])
+
+        self._add_fixed_string(auth_header, self.camera.serial, 16)
+
+        client_id = urllib.parse.parse_qs(self.target.query).get("client_id", [0])[0]
+        auth_header.extend(int(client_id).to_bytes(4, byteorder="big"))
+        auth_header.extend([0x01, 0x08])
+
+        self._add_fixed_string(auth_header, self.liveview_token, 64)
+
+        conn_id = self.target.path.split("/")[-1].split("__")[0]
+        self._add_fixed_string(auth_header, conn_id, 16)
+
+        auth_header.extend([0x00, 0x00, 0x00, 0x01])
+        return auth_header
+
+    async def write_immi_frame(
+        self, msgtype: int, sequence: int, payload: bytes = b""
+    ) -> None:
+        """Write one outbound IMMI frame to Blink."""
+        if self.target_writer is None or self.target_writer.is_closing():
+            raise RuntimeError("Blink IMMI target is not connected")
+        if len(payload) > MAX_IMMI_PAYLOAD_BYTES:
+            raise ValueError(f"IMMI payload is too large: {len(payload)} bytes")
+
+        header = bytearray()
+        header.append(msgtype & 0xFF)
+        header.extend((sequence & 0xFFFFFFFF).to_bytes(4, byteorder="big"))
+        header.extend(len(payload).to_bytes(4, byteorder="big"))
+
+        async with self._write_lock:
+            self.target_writer.write(header)
+            if payload:
+                self.target_writer.write(payload)
+            await self.target_writer.drain()
+
+    async def send_session_command(self, command: int) -> None:
+        """Send a Walnut live-view session command."""
+        await self.write_immi_frame(IMMI_DATA_FLAG_SESSION_LV_CMD, command)
+
+    async def send_inline_command(self, command: int) -> None:
+        """Send an inline live-view command, the kind that works the lamp."""
+        await self.write_immi_frame(IMMI_DATA_FLAG_INLINE_LV_CMD, command)
+
+    async def send_audio_config(self) -> None:
+        """Send the empty AAC-LC audio config marker seen in Blink sessions."""
+        await self.write_immi_frame(
+            IMMI_DATA_FLAG_AUDIO_CONFIG,
+            IMMI_AUDIO_CONFIG_SEQUENCE,
+        )
+
+    async def send_audio_frame(self, timestamp: int, payload: bytes) -> None:
+        """Send one encoded microphone audio frame."""
+        await self.write_immi_frame(IMMI_DATA_FLAG_AUDIO, timestamp, payload)
+
+    async def _read_immi_frame(self) -> tuple[int, int, bytes] | None:
+        """Read one complete IMMI frame from Blink's TLS stream."""
+        try:
+            header = await self.target_reader.readexactly(IMMI_HEADER_BYTES)
+        except asyncio.IncompleteReadError as err:
+            if err.partial:
+                LOGGER.warning(
+                    "Blink IMMI stream ended mid-header: %d bytes, expected %d",
+                    len(err.partial),
+                    IMMI_HEADER_BYTES,
+                )
+            else:
+                LOGGER.debug("Blink IMMI stream ended before the next header")
+            return None
+
+        msgtype = header[0]
+        sequence = int.from_bytes(header[1:5], byteorder="big")
+        payload_length = int.from_bytes(header[5:9], byteorder="big")
+        LOGGER.debug(
+            "Received IMMI packet: msgtype=%d, sequence=%d, payload_length=%d",
+            msgtype,
+            sequence,
+            payload_length,
+        )
+
+        if payload_length > MAX_IMMI_PAYLOAD_BYTES:
+            LOGGER.warning(
+                "Blink IMMI payload is too large: %d bytes, max %d",
+                payload_length,
+                MAX_IMMI_PAYLOAD_BYTES,
+            )
+            return None
+
+        if payload_length == 0:
+            return msgtype, sequence, b""
+
+        try:
+            payload = await self.target_reader.readexactly(payload_length)
+        except asyncio.IncompleteReadError as err:
+            LOGGER.warning(
+                "Blink IMMI stream ended mid-payload: %d bytes, expected %d",
+                len(err.partial),
+                payload_length,
+            )
+            return None
+
+        return msgtype, sequence, payload
+
+    def _note_accessory_message(self, sequence: int) -> None:
+        """Keep what the camera reports about its lamp."""
+        if sequence in (LIVEVIEW_ACCESSORY_LIGHTS_OFF, LIVEVIEW_ACCESSORY_LIGHTS_ON):
+            self.flood_light = sequence == LIVEVIEW_ACCESSORY_LIGHTS_ON
+            LOGGER.info(
+                "Camera reports its flood light %s", "on" if self.flood_light else "off"
+            )
+            return
+        LOGGER.debug("Ignoring IMMI accessory message %d", sequence)
+
+    async def _write_to_clients(self, payload: bytes) -> None:
+        for writer in list(self.clients):
+            if writer.is_closing():
+                continue
+            writer.write(payload)
+            await writer.drain()
+
+    async def recv(self) -> None:
+        """Copy complete MPEG-TS payload frames from Blink to local clients."""
+        if self.target_reader is None or self.target_writer is None:
+            return
+
+        try:
+            LOGGER.debug("Starting exact-frame copy from Blink target to clients")
+            while not self.target_reader.at_eof():
+                frame = await self._read_immi_frame()
+                if frame is None:
+                    break
+
+                msgtype, sequence, payload = frame
+                if msgtype == IMMI_DATA_FLAG_ACCESSORY_MESSAGE:
+                    self._note_accessory_message(sequence)
+                    continue
+                if not payload:
+                    LOGGER.debug("Skipping empty IMMI payload for msgtype %d", msgtype)
+                    continue
+
+                if msgtype != 0x00:
+                    LOGGER.debug(
+                        "Skipping unsupported IMMI msgtype %d (%d bytes, prefix=%s)",
+                        msgtype,
+                        len(payload),
+                        payload[:16].hex(),
+                    )
+                    continue
+
+                if payload[0] != 0x47:
+                    LOGGER.debug(
+                        "Skipping video payload missing MPEG-TS sync byte "
+                        "(%d bytes, prefix=%s)",
+                        len(payload),
+                        payload[:16].hex(),
+                    )
+                    continue
+
+                # Nothing comes back while the guard is still finding out
+                # whether the audio the camera announced is coming.
+                payload = self._audio_guard.push(payload)
+                if not payload:
+                    continue
+
+                LOGGER.debug("Sending %d MPEG-TS bytes to clients", len(payload))
+                await self._write_to_clients(payload)
+
+                await asyncio.sleep(0)
+
+            # A stream that ends inside the guard's wait still owes its clients
+            # what it sent.
+            tail = self._audio_guard.flush()
+            if tail:
+                await self._write_to_clients(tail)
+        except ssl.SSLError as err:
+            if err.reason != "APPLICATION_DATA_AFTER_CLOSE_NOTIFY":
+                LOGGER.exception("SSL error while receiving Blink IMMI data")
+        except Exception:
+            LOGGER.exception("Error while receiving Blink IMMI data")
+        finally:
+            if self.target_writer is not None and not self.target_writer.is_closing():
+                self.target_writer.close()
+            LOGGER.debug("Receiving was aborted, aborting sending")
+
+class BlinkClient:
+    """Owns BlinkPy auth/session state and camera lookup."""
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        config_base: Path,
+        pin: str | None,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+        pin_provider: Callable[[], Awaitable[str]] | None = None,
+        state_callback: Callable[[str], None] | None = None,
+        fresh_login: bool = False,
+        persist_intermediate: bool = True,
+    ):
+        self.config = config
+        self.config_base = config_base
+        self.pin = pin
+        self._username = username
+        self._password = password
+        self._pin_provider = pin_provider
+        self._state_callback = state_callback
+        self._fresh_login = fresh_login
+        self._persist_intermediate = persist_intermediate
+        self._auth_revoked = False
+        self.auth_file = resolve_path(config["auth_file"], config_base)
+        self.session: ClientSession | None = None
+        self.blink: Blink | None = None
+        self.ready = False
+
+    async def start(self) -> None:
+        if self.blink is not None:
+            return
+
+        self.session = create_client_session()
+        login_data = load_json_file(self.auth_file)
+
+        if self._fresh_login:
+            # Deliberate reauthentication must contact Blink instead of silently
+            # accepting the cached refresh token. Keep only the stable device id;
+            # no token or account response is copied into the candidate session.
+            login_data = {
+                key: login_data[key]
+                for key in ("hardware_id",)
+                if login_data.get(key)
+            }
+
+        username = self._username
+        if username is None:
+            username = os.getenv(self.config["username_env"], "")
+        password = self._password
+        if password is None:
+            password = os.getenv(self.config["password_env"], "")
+        if username:
+            login_data["username"] = username
+        if password:
+            login_data["password"] = password
+
+        _discard_bad_hardware_id(login_data)
+
+        auth: Auth | None = None
+
+        pending_auth_data: dict[str, Any] = {}
+
+        def auth_data_without_password() -> dict[str, Any]:
+            if auth is None:
+                return {}
+            auth_data = dict(auth.login_attributes)
+            auth_data.pop("password", None)
+            return auth_data
+
+        def save_auth_callback() -> None:
+            if auth is not None and not self._auth_revoked:
+                pending_auth_data.clear()
+                pending_auth_data.update(auth_data_without_password())
+                if self._persist_intermediate:
+                    save_json_file(self.auth_file, pending_auth_data)
+
+        def commit_auth_cache() -> None:
+            if self._auth_revoked:
+                return
+            pending_auth_data.clear()
+            pending_auth_data.update(auth_data_without_password())
+            save_json_file(self.auth_file, pending_auth_data)
+
+        auth = Auth(
+            login_data=login_data,
+            no_prompt=True,
+            session=self.session,
+            callback=save_auth_callback,
+        )
+        # Imported here: clips imports this module. Motion and last_record
+        # come from blinkpy's media/changed call, which Blink stopped
+        # answering with new clips (#98); this points it at the v4 list.
+        # blink-bridge: clips.py is not vendored (this tool never lists clips),
+        # so the motion-clip patch is skipped when it is absent.
+        try:
+            from .clips import install_motion_clip_patch
+        except ImportError:
+            install_motion_clip_patch = None
+        if install_motion_clip_patch is not None:
+            install_motion_clip_patch()
+        blink = Blink(refresh_rate=60, session=self.session)
+        blink.auth = auth
+        self.blink = blink
+
+        try:
+            code = ""
+            try:
+                started = await blink.start()
+            except BlinkTwoFARequiredError:
+                # Save the auth state BEFORE we go looking for a code.
+                #
+                # blinkpy generates a fresh hardware_id in Auth.__init__:
+                #     self.hardware_id = str(uuid.uuid4()).upper()
+                # and Blink ties the 2FA code to exactly that id. Previously
+                # this exception path exited without ever reaching
+                # save_auth_callback(), so a second run drew a new id and the
+                # code the user typed belonged to a device that no longer
+                # existed. That is why every documented flow now completes the
+                # PIN inside this one running process instead of restarting.
+                #
+                # login_attributes carries hardware_id, and Auth.startup()
+                # picks it back up on the next run.
+                save_auth_callback()
+                if self._state_callback is not None:
+                    self._state_callback("waiting_for_pin")
+
+                if self._pin_provider is not None:
+                    code = await self._pin_provider()
+                else:
+                    action, warning = plan_2fa_code(
+                        self.pin,
+                        os.getenv(self.config["twofa_env"], ""),
+                        interactive=sys.stdin.isatty(),
+                    )
+                    if warning:
+                        LOGGER.warning("%s", warning)
+                    if action == "prompt":
+                        code = input("Blink 2FA code: ").strip()
+                if not code:
+                    # In a container there is no tty, so wait in this same
+                    # OAuth session instead of exiting. Exiting would start a
+                    # brand new session on the next run, which is the bug
+                    # above.
+                    code = await _wait_for_pin()
+                if not code:
+                    raise RuntimeError(
+                        "Blink requires 2FA and no code arrived in time. Put it "
+                        "in the add-on option blink_2fa_code, or in one of "
+                        + ", ".join(PIN_FILES)
+                    ) from None
+                started = await blink.send_2fa_code(code)
+
+            if not started:
+                if code:
+                    raise AuthFlowError("invalid_pin")
+                raise AuthFlowError("credential_failure")
+
+            configured_count = len(self.configured_cameras())
+            if configured_count and not blink.cameras:
+                raise RuntimeError(
+                    "Blink camera discovery returned zero cameras while "
+                    f"{configured_count} cameras are configured"
+                )
+
+            commit_auth_cache()
+            # From here the cache is this client's own. BlinkPy calls the
+            # callback again on every token refresh, and those must reach disk
+            # or a restart would replay an already-rotated refresh token.
+            self._persist_intermediate = True
+            self.ready = True
+            if self._password is not None and auth is not None:
+                # Browser-provided credentials are only needed for this login.
+                auth.login_attributes.pop("password", None)
+            self._username = None
+            self._password = None
+            LOGGER.info("Blink login ready; discovered %d cameras", len(blink.cameras))
+        except Exception:
+            if auth is not None and self._password is not None:
+                auth.login_attributes.pop("password", None)
+            self._username = None
+            self._password = None
+            await self.close()
+            raise
+
+    def revoke_auth(self) -> None:
+        """Prevent in-flight BlinkPy refresh callbacks restoring a reset cache."""
+        self._auth_revoked = True
+
+    async def close(self) -> None:
+        if self.session is not None:
+            await self.session.close()
+        self.session = None
+        self.blink = None
+        self.ready = False
+
+    def configured_cameras(self) -> dict[str, dict[str, Any]]:
+        return self.config.get("cameras", {})
+
+    def status(self) -> dict[str, Any]:
+        blink = self.blink
+        expiration: float | None = None
+        if blink is not None and blink.auth is not None:
+            try:
+                expiration = float(blink.auth.login_attributes.get("expiration_date"))
+            except (TypeError, ValueError):
+                expiration = None
+        return {
+            "ready": self.ready,
+            "cameras_discovered": len(blink.cameras) if self.ready and blink is not None else 0,
+            "cameras_configured": len(self.configured_cameras()),
+            "token_expiration": expiration,
+        }
+
+    def _require_blink(self) -> Blink:
+        if self.blink is None or not self.ready:
+            raise RuntimeError("Blink client is not started")
+        return self.blink
+
+    def camera_for_slug(self, slug: str) -> Any:
+        blink = self._require_blink()
+        cameras = list(blink.cameras.items())
+        spec = self.configured_cameras().get(slug, {})
+
+        for _name, camera in cameras:
+            if spec.get("id") and str(camera.camera_id) == str(spec["id"]):
+                return camera
+            if spec.get("serial") and str(camera.serial) == str(spec["serial"]):
+                return camera
+            if spec.get("name") and str(camera.name).casefold() == str(
+                spec["name"]
+            ).casefold():
+                return camera
+
+        for name, camera in cameras:
+            if normalize_slug(name) == slug:
+                return camera
+
+        raise KeyError(slug)
+
+    def camera_slug(self, camera: Any, fallback_name: str) -> str:
+        for slug, spec in self.configured_cameras().items():
+            if spec.get("id") and str(camera.camera_id) == str(spec["id"]):
+                return slug
+            if spec.get("serial") and str(camera.serial) == str(spec["serial"]):
+                return slug
+        return normalize_slug(fallback_name)
+
+    def list_cameras(self) -> list[dict[str, Any]]:
+        blink = self._require_blink()
+        rows = []
+        for name, camera in blink.cameras.items():
+            slug = self.camera_slug(camera, name)
+            rows.append(
+                {
+                    "slug": slug,
+                    "name": name,
+                    "id": str(camera.camera_id),
+                    "serial": camera.serial,
+                    "network_id": str(camera.network_id),
+                    "camera_type": camera.camera_type or "default",
+                    "product_type": camera.product_type,
+                    "firmware": camera.version,
+                    "ptt_supported": camera_ptt_supported(
+                        camera, self.config, slug=slug
+                    ),
+                    "entity_id": self.configured_cameras()
+                    .get(slug, {})
+                    .get("entity_id"),
+                    "mpegts_url": f"/cameras/{slug}/mpegts",
+                    "hls_url": f"/cameras/{slug}/hls/index.m3u8",
+                }
+            )
+        rows.sort(key=lambda row: row["slug"])
+        return rows
+
+@dataclass
+class LiveViewHandle:
+    # Two shapes reach here. BlinkRtspLiveStream is not a subclass of the other
+    # one - it is a separate class offering the same surface (.socket, .server,
+    # feed(), stop()), because the RTSP path shares no code with the IMMI path.
+    stream: TokenAwareBlinkLiveStream | BlinkRtspLiveStream
+    feed_task: asyncio.Task[None]
+    config: dict[str, Any]
+
+    @property
+    def host(self) -> str:
+        return str(self.stream.socket.getsockname()[0])
+
+    @property
+    def port(self) -> int:
+        return int(self.stream.socket.getsockname()[1])
+
+    @property
+    def tcp_url(self) -> str:
+        return f"tcp://{self.host}:{self.port}"
+
+    async def close(self) -> None:
+        self.stream.stop()
+        self.feed_task.cancel()
+        # Awaiting the feed task re-raises whatever killed it, and every caller
+        # of close() is tearing down: mpegts_handler and HlsSession both call
+        # it from a finally, so a session Blink refused came back out here and
+        # replaced the real failure with itself. The request then ended as a
+        # bare 500 while the actual cause sat further up the log with nothing
+        # pointing at it.
+        #
+        # The feed task's failure is the session's failure and it has already
+        # happened; there is nothing a teardown can do about it. So it is
+        # reported here in full, named as what it is, and not re-raised.
+        # CancelledError is a BaseException and is deliberately not caught by
+        # the second clause: cancellation has to keep propagating.
+        try:
+            await self.feed_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            LOGGER.exception(
+                "The Blink live-view feed for this session ended on an error. "
+                "This is the reason the live view stopped, not a fault in "
+                "closing it, and the session is gone either way. A refused "
+                "connection here usually means Blink would not open the "
+                "session at all: the camera may be busy in another app, "
+                "asleep on a weak signal, or the account may be rate-limited "
+                "after repeated attempts. Retry once, then leave it a few "
+                "minutes before trying again."
+            )
+        server = self.stream.server
+        if server is not None:
+            await server.wait_closed()
+
+    async def start_audio(self) -> None:
+        await self.stream.send_session_command(LIVEVIEW_SESSION_COMMAND_START_AUDIO)
+        if bool(self.config.get("ptt_send_audio_config", False)):
+            await self.stream.send_audio_config()
+
+    async def stop_audio(self) -> None:
+        await self.stream.send_session_command(LIVEVIEW_SESSION_COMMAND_STOP_AUDIO)
+
+    async def send_audio_frame(self, timestamp: int, payload: bytes) -> None:
+        await self.stream.send_audio_frame(timestamp, payload)
+
+    @property
+    def flood_light(self) -> bool | None:
+        """The lamp state the camera has reported over this session, if any."""
+        return getattr(self.stream, "flood_light", None)
+
+    async def set_flood_light(self, on: bool) -> None:
+        """Work the lamp over this session, the way the Blink app does it."""
+        await self.stream.send_inline_command(
+            LIVEVIEW_INLINE_COMMAND_LIGHTS_ON if on else LIVEVIEW_INLINE_COMMAND_LIGHTS_OFF
+        )
+
+class BlinkStreamBroker:
+    """Starts one Blink live-view session per consumer."""
+
+    def __init__(self, client: BlinkClient | None):
+        # None until the managed authentication flow hands over a live client.
+        self.client = client
+
+    async def start_liveview(self, slug: str) -> LiveViewHandle:
+        camera = self.client.camera_for_slug(slug)
+        response = await self._request_liveview(camera)
+        server = str(response.get("server", ""))
+
+        # Blink hands some cameras an rtsps:// URL instead of immis://; see
+        # rtsp.py for why handing that URL to ffmpeg does not work.
+        if server.startswith(("rtsp://", "rtsps://")):
+            rtsp_stream = BlinkRtspLiveStream(
+                camera,
+                response,
+                audio_wait_seconds=audio_wait_from_config(self.client.config),
+            )
+            await rtsp_stream.start(host="127.0.0.1", port=None)
+            try:
+                await rtsp_stream.connect()
+            except Exception:
+                rtsp_stream.stop()
+                raise
+            feed_task = asyncio.create_task(
+                rtsp_stream.feed(), name=f"blink-rtsp-{slug}"
+            )
+            LOGGER.info(
+                "Started Blink liveview (RTSP) for %s: %s",
+                slug,
+                redact_liveview_response(response),
+            )
+            return LiveViewHandle(
+                stream=rtsp_stream, feed_task=feed_task, config=self.client.config
+            )
+
+        if not server:
+            # Distinct from "unsupported": Blink intermittently returns no
+            # server at all after "v6 liveview request failed ... falling
+            # back". Reporting that as "Unsupported liveview server URL: " is
+            # misleading - no session was ever created.
+            raise RuntimeError(
+                f"Blink returned no liveview server for {slug}; "
+                "the session was never created"
+            )
+        if not server.startswith("immis://"):
+            raise RuntimeError(f"Unsupported liveview server URL: {server}")
+
+        stream = TokenAwareBlinkLiveStream(
+            camera,
+            response,
+            send_token=bool(self.client.config.get("send_liveview_token", False)),
+            audio_wait_seconds=audio_wait_from_config(self.client.config),
+        )
+        await stream.start(host="127.0.0.1", port=None)
+        feed_task = asyncio.create_task(stream.feed(), name=f"blink-feed-{slug}")
+        LOGGER.info(
+            "Started Blink liveview for %s: %s",
+            slug,
+            redact_liveview_response(response),
+        )
+        return LiveViewHandle(stream=stream, feed_task=feed_task, config=self.client.config)
+
+    async def _request_liveview(self, camera: Any) -> dict[str, Any]:
+        prefer_v6 = bool(self.client.config.get("prefer_v6_liveview", True))
+        camera_type = camera.camera_type or ""
+        product_type = getattr(camera, "product_type", "") or ""
+        blink = self.client._require_blink()
+
+        if camera_type == "mini" or product_type == "owl":
+            url = (
+                f"{blink.urls.base_url}/api/v2/accounts/{blink.account_id}"
+                f"/networks/{camera.network_id}/owls/{camera.camera_id}/liveview"
+            )
+            response = await blink_api.http_post(
+                blink, url=url, data=json.dumps({"intent": "liveview"})
+            )
+            if isinstance(response, dict) and response.get("server"):
+                return response
+            LOGGER.warning(
+                "v2 owl liveview request failed for %s: %s",
+                camera.name,
+                redact_liveview_response(response)
+                if isinstance(response, dict)
+                else response,
+            )
+
+        if prefer_v6 and not camera_type:
+            url = (
+                f"{blink.urls.base_url}/api/v6/accounts/{blink.account_id}"
+                f"/networks/{camera.network_id}/cameras/{camera.camera_id}/liveview"
+            )
+            response = await blink_api.http_post(
+                blink, url=url, data=json.dumps({"intent": "liveview"})
+            )
+            if isinstance(response, dict) and response.get("server"):
+                return response
+            LOGGER.warning("v6 liveview request failed for %s; falling back", camera.name)
+
+        return await blink_api.request_camera_liveview(
+            camera.sync.blink,
+            camera.sync.network_id,
+            camera.camera_id,
+            camera_type=camera_type,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Waiting for the 2FA code, instead of exiting and starting over
+#
+# Blink sends the code only after a successful credential check, and it is tied
+# to the hardware_id of the session that asked for it. Exiting here and asking
+# the user to restart therefore cannot work: the restart opens a new session
+# with a new id.
+#
+# So the process stays in the open session and waits. Two sources, in order:
+#
+#   1. The add-on option blink_2fa_code, read from the Supervisor API. Reading
+#      /data/options.json does not work - the Supervisor writes that file only
+#      at start, so a value typed while we wait would never be seen.
+#   2. A file, for anyone not running this as a Home Assistant add-on.
+#
+# Requires `hassio_api: true` in config.yaml for (1) and `share:rw` for (2).
+
+PIN_FILES = (
+    "/share/blink_2fa_pin.txt",
+    "/data/blink_2fa_pin.txt",
+)
+PIN_WAIT_SECONDS = 900      # 15 minutes; the code itself expires sooner
+PIN_POLL_SECONDS = 5
+
+async def _pin_from_supervisor() -> str:
+    """Read blink_2fa_code from the add-on's current options.
+
+    A failure here is not an error - it just means we fall back to the file.
+    """
+    token = os.getenv("SUPERVISOR_TOKEN", "")
+    if not token:
+        return ""
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                "http://supervisor/addons/self/info",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as response:
+                if response.status != 200:
+                    return ""
+                data = await response.json()
+        return str(
+            (data.get("data") or {}).get("options", {}).get("blink_2fa_code") or ""
+        ).strip()
+    except Exception as error:          # never break the wait loop
+        LOGGER.debug("Supervisor lookup failed: %s", error)
+        return ""
+
+async def _wait_for_pin() -> str:
+    """Block until a 2FA code appears, or the wait runs out."""
+    LOGGER.warning("=" * 63)
+    LOGGER.warning("Blink sent a 2FA code.")
+    LOGGER.warning("Do NOT restart this add-on - it is waiting for the code.")
+    LOGGER.warning("Put it in the add-on option blink_2fa_code and save,")
+    LOGGER.warning("or write it to one of:")
+    for path in PIN_FILES:
+        LOGGER.warning("    %s", path)
+    LOGGER.warning("Waiting up to %d minutes.", PIN_WAIT_SECONDS // 60)
+    LOGGER.warning("=" * 63)
+
+    waited = 0
+    while waited < PIN_WAIT_SECONDS:
+        value = await _pin_from_supervisor()
+        if value:
+            LOGGER.info("Read 2FA code from the add-on options.")
+            return value
+        for path in PIN_FILES:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    value = handle.read().strip()
+            except OSError:
+                continue
+            if value:
+                LOGGER.info("Read 2FA code from %s.", path)
+                with contextlib.suppress(OSError):
+                    os.remove(path)          # do not leave it lying around
+                return value
+        await asyncio.sleep(PIN_POLL_SECONDS)
+        waited += PIN_POLL_SECONDS
+        if waited % 60 == 0:
+            LOGGER.info("still waiting for the 2FA code (%d s)", waited)
+
+    LOGGER.error("No 2FA code arrived within %d s.", PIN_WAIT_SECONDS)
+    return ""
