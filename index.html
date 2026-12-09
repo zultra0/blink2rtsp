@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blink2rtsp</title>
+<meta name="description" content="Turn Blink cameras into RTSP, HLS, WebRTC and ONVIF streams for NVRs, Frigate and VLC.">
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121820;
+    --panel-2: #0f141b;
+    --line: #223041;
+    --text: #e6edf3;
+    --muted: #93a1b1;
+    --accent: #3ddc97;
+    --accent-2: #5cc8ff;
+    --warn: #ffb454;
+    --code: #0a0e13;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f6f8fa; --panel: #ffffff; --panel-2: #f0f3f6; --line: #d5dde6;
+      --text: #14202b; --muted: #55677a; --accent: #0a8f5c; --accent-2: #0b6fb0;
+      --warn: #a45f00; --code: #eef2f6;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f8fa; --panel: #ffffff; --panel-2: #f0f3f6; --line: #d5dde6;
+    --text: #14202b; --muted: #55677a; --accent: #0a8f5c; --accent-2: #0b6fb0;
+    --warn: #a45f00; --code: #eef2f6;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent-2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+
+  /* top bar */
+  nav { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(10px);
+        background: color-mix(in srgb, var(--bg) 82%, transparent); border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+  .brand { font-weight: 700; letter-spacing: .2px; color: var(--text); display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
+         box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); }
+  nav .links { display: flex; gap: 22px; align-items: center; font-size: 14px; }
+  nav .links a { color: var(--muted); }
+  nav .links a:hover { color: var(--text); text-decoration: none; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px; border-radius: 10px;
+         border: 1px solid var(--line); background: var(--panel); color: var(--text); font-weight: 600; font-size: 15px; cursor: pointer; }
+  .btn:hover { text-decoration: none; border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #04130c; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.small { padding: 6px 12px; font-size: 13px; }
+
+  /* hero */
+  .hero { padding: 84px 0 56px; text-align: center; position: relative; overflow: hidden; }
+  .hero::before { content: ""; position: absolute; inset: -20% -10% auto -10%; height: 520px; z-index: -1;
+    background: radial-gradient(60% 60% at 50% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 70%),
+                radial-gradient(40% 50% at 85% 10%, color-mix(in srgb, var(--accent-2) 14%, transparent), transparent 70%); }
+  .pill { display: inline-block; font-size: 13px; color: var(--muted); border: 1px solid var(--line);
+          padding: 5px 12px; border-radius: 999px; background: var(--panel); margin-bottom: 22px; }
+  h1 { font-size: clamp(38px, 7vw, 68px); line-height: 1.05; margin: 0 0 18px; letter-spacing: -1.5px; }
+  h1 .g { background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text;
+          background-clip: text; color: transparent; }
+  .lead { max-width: 640px; margin: 0 auto 30px; font-size: 19px; color: var(--muted); }
+  .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+
+  /* flow diagram */
+  .flow { margin: 54px auto 0; display: flex; align-items: stretch; justify-content: center; gap: 10px; flex-wrap: wrap; }
+  .node { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 18px;
+          min-width: 140px; text-align: left; }
+  .node b { display: block; font-size: 15px; }
+  .node span { font-size: 13px; color: var(--muted); }
+  .arrow { align-self: center; color: var(--muted); font-size: 22px; }
+  .node.hl { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
+
+  section { padding: 56px 0; }
+  h2 { font-size: 30px; margin: 0 0 8px; letter-spacing: -.5px; }
+  .sub { color: var(--muted); margin: 0 0 30px; max-width: 660px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 17px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .ico { font-size: 22px; margin-bottom: 10px; }
+
+  /* code blocks */
+  .term { background: var(--code); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin: 14px 0; }
+  .term .bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px 8px 16px;
+               border-bottom: 1px solid var(--line); background: var(--panel-2); font-size: 12px; color: var(--muted); }
+  .term pre { margin: 0; padding: 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.6; }
+  .term .c { color: var(--muted); }
+  .step { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 16px; margin-bottom: 8px; }
+  .step > div { min-width: 0; }
+  .num { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+         background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); }
+  .step h3 { margin: 4px 0 2px; font-size: 18px; }
+  .step p { margin: 0 0 4px; color: var(--muted); }
+
+  /* url table */
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line);
+          border-radius: var(--radius); overflow: hidden; font-size: 14.5px; }
+  .tryit { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; align-items: end;
+           background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; margin-bottom: 16px; }
+  .tryit label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  .tryit input { display: block; width: 100%; margin-top: 6px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+                 background: var(--code); color: var(--text); font: inherit; font-size: 15px; text-transform: none; letter-spacing: 0; }
+  .tryit input:focus { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); border-color: var(--accent); }
+  .tryit .result { font-size: 14px; color: var(--muted); padding-bottom: 10px; }
+  .tryit .result code { color: var(--accent); }
+  .tablewrap { overflow-x: auto; border-radius: var(--radius); }
+  .tablewrap table { min-width: 620px; }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--panel-2); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  tr:last-child td { border-bottom: 0; }
+  td code { color: var(--accent); word-break: break-all; }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .tag.ok { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); }
+  .tag.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+
+  .notice { border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--panel));
+            border-radius: var(--radius); padding: 18px 22px; color: var(--text); }
+  .notice b { color: var(--warn); }
+  ul.clean { padding-left: 20px; margin: 10px 0 0; color: var(--muted); }
+  ul.clean li { margin: 6px 0; }
+  footer { border-top: 1px solid var(--line); padding: 30px 0 50px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+  @media (max-width: 640px) {
+    nav .links a.hide-s { display: none; }
+    .hero { padding-top: 56px; }
+    .arrow { transform: rotate(90deg); width: 100%; text-align: center; }
+    .node { width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><span class="dot"></span>blink2rtsp</a>
+    <div class="links">
+      <a class="hide-s" href="#features">Features</a>
+      <a class="hide-s" href="#install">Install</a>
+      <a class="hide-s" href="#webui">Web UI</a>
+      <a class="hide-s" href="#urls">Stream URLs</a>
+      <a class="hide-s" href="#limits">Limits</a>
+      <a class="btn small" href="https://github.com/zultra0/blink2rtsp">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <span class="pill">Early software &middot; self-hosted &middot; MIT licensed</span>
+    <h1>Blink cameras as <span class="g">RTSP</span> and <span class="g">ONVIF</span> streams</h1>
+    <p class="lead">A small bridge that logs in to Blink, starts a live view only when something asks for it, and serves it as standard streams for Frigate, NVRs and VLC.</p>
+    <div class="cta">
+      <a class="btn primary" href="#install">Get started</a>
+      <a class="btn" href="https://github.com/zultra0/blink2rtsp">View on GitHub</a>
+    </div>
+
+    <div class="flow" aria-label="How it works">
+      <div class="node"><b>Blink cloud</b><span>your cameras</span></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node hl"><b>blink2rtsp</b><span>owns the one login, on demand</span></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node"><b>ffmpeg + MediaMTX</b><span>RTSP, HLS, WebRTC, SRT</span></div>
+      <div class="arrow">&rarr;</div>
+      <div class="node"><b>Your NVR</b><span>Frigate, VLC, ONVIF clients</span></div>
+    </div>
+  </div>
+</header>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What it does</h2>
+    <p class="sub">One program on a Linux box (a Raspberry Pi is enough) that makes each Blink camera look like an ordinary network camera.</p>
+    <div class="grid">
+      <div class="card"><div class="ico">&#127909;</div><h3>Standard streams</h3>
+        <p>Every camera gets an RTSP address, plus HLS and WebRTC pages you can open in a browser, and SRT.</p></div>
+      <div class="card"><div class="ico">&#128269;</div><h3>ONVIF discovery</h3>
+        <p>Each camera appears as its own ONVIF device, so NVRs with discovery can find it, with optional username and password.</p></div>
+      <div class="card"><div class="ico">&#9889;</div><h3>Only streams on demand</h3>
+        <p>A live view starts when a viewer connects and stops after a limit, so it is easier on Blink's session limits and your batteries.</p></div>
+      <div class="card"><div class="ico">&#129517;</div><h3>Auto-detected address</h3>
+        <p>It works out the machine's own LAN IP, and <code>list</code> prints every camera's URLs. No IP to type in.</p></div>
+      <div class="card"><div class="ico">&#128274;</div><h3>Local by design</h3>
+        <p>The relay ports listen on loopback only, and your session is stored on your own machine with restricted permissions.</p></div>
+      <div class="card"><div class="ico">&#129521;</div><h3>Plain pieces</h3>
+        <p>Python, ffmpeg and MediaMTX with systemd units. No Docker needed and no separate proxy to run.</p></div>
+      <div class="card"><div class="ico">&#128421;</div><h3>Optional web UI</h3>
+        <p>A password-protected page on port 8099 to change settings, copy stream URLs and read logs. Local network only.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="sub">For Debian, Ubuntu or Raspberry Pi OS. The repository README has the full details.</p>
+
+    <div class="step"><div class="num">1</div><div>
+      <h3>Put the files in place</h3>
+      <p>Needs Python 3, ffmpeg and the MediaMTX binary.</p>
+      <div class="term"><div class="bar"><span>bash</span><button class="btn small" data-copy>Copy</button></div>
+<pre>sudo apt install -y python3-venv ffmpeg
+sudo useradd --system --home /var/lib/blink-bridge --shell /usr/sbin/nologin blink-bridge
+sudo install -d -o blink-bridge -g blink-bridge -m 750 /var/lib/blink-bridge
+sudo mkdir -p /opt/blink-bridge /etc/blink-bridge
+sudo cp -r blink_bridge.py onvif_bridge.py webui.py blink_core LICENSE LICENSE-blink-live-view-proxy NOTICE.md /opt/blink-bridge/
+sudo chmod -R a+rX /opt/blink-bridge
+sudo python3 -m venv /opt/blink-bridge/.venv
+sudo /opt/blink-bridge/.venv/bin/python3 -m pip install aiohttp "blinkpy==0.25.9" certifi
+sudo cp config.example.json /etc/blink-bridge/config.json</pre></div>
+    </div></div>
+
+    <div class="step"><div class="num">2</div><div>
+      <h3>Log in once</h3>
+      <p>The password is typed hidden. Blink emails a PIN, so enter the newest one and don't retry in a loop.</p>
+      <div class="term"><div class="bar"><span>bash</span><button class="btn small" data-copy>Copy</button></div>
+<pre>sudo -u blink-bridge /opt/blink-bridge/.venv/bin/python /opt/blink-bridge/blink_bridge.py \
+  -c /etc/blink-bridge/config.json login</pre></div>
+    </div></div>
+
+    <div class="step"><div class="num">3</div><div>
+      <h3>Generate the config and start the services</h3>
+      <div class="term"><div class="bar"><span>bash</span><button class="btn small" data-copy>Copy</button></div>
+<pre>sudo python3 /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json mediamtx -o /etc/blink-bridge/mediamtx.yml
+sudo cp blink-bridge.service blink-bridge-onvif.service mediamtx.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now blink-bridge mediamtx blink-bridge-onvif</pre></div>
+    </div></div>
+
+    <div class="step"><div class="num">4</div><div>
+      <h3>See your URLs</h3>
+      <div class="term"><div class="bar"><span>bash</span><button class="btn small" data-copy>Copy</button></div>
+<pre>sudo python3 /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json list</pre></div>
+    </div></div>
+
+    <div class="step" id="webui"><div class="num">5</div><div>
+      <h3>Optional: the web UI</h3>
+      <p>Set a password (at least 10 characters, typed hidden), then start the UI and the unit that applies saved changes. Open <code>http://&lt;server-ip&gt;:8099/</code>.</p>
+      <div class="term"><div class="bar"><span>bash</span><button class="btn small" data-copy>Copy</button></div>
+<pre>sudo python3 /opt/blink-bridge/blink_bridge.py -c /etc/blink-bridge/config.json webui-password
+sudo chown blink-bridge:blink-bridge /etc/blink-bridge/config.json
+sudo chmod 640 /etc/blink-bridge/config.json
+sudo cp blink-bridge-webui.service blink-bridge-apply.service blink-bridge-apply.path /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now blink-bridge-webui blink-bridge-apply.path</pre></div>
+    </div></div>
+  </div>
+</section>
+
+<section id="urls">
+  <div class="wrap">
+    <h2>Stream URLs</h2>
+    <p class="sub">Type your camera's name exactly as it appears in the Blink app and the addresses below update. The URL name is the camera name in lower case, with spaces and symbols turned into underscores.</p>
+    <div class="tryit">
+      <label>Camera name
+        <input id="cam-name" type="text" value="Porch" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Server address
+        <input id="cam-host" type="text" value="" placeholder="e.g. 192.168.1.50" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Camera number
+        <input id="cam-num" type="number" min="1" max="50" value="1" title="Position of this camera when all cameras are sorted by URL name, starting at 1. Sets the ONVIF port.">
+      </label>
+      <div class="result">URL name: <code id="cam-slug">porch</code></div>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Type</th><th>Address</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>RTSP</td><td><code>rtsp://<span class="u-host">&lt;server&gt;</span>:8554/<span class="u-slug">porch</span></code></td><td><span class="tag ok">tested</span></td></tr>
+        <tr><td>HLS (browser)</td><td><code>http://<span class="u-host">&lt;server&gt;</span>:8888/<span class="u-slug">porch</span>/</code></td><td><span class="tag ok">tested</span></td></tr>
+        <tr><td>WebRTC (browser)</td><td><code>http://<span class="u-host">&lt;server&gt;</span>:8889/<span class="u-slug">porch</span>/</code></td><td><span class="tag warn">untested</span></td></tr>
+        <tr><td>SRT</td><td><code>srt://<span class="u-host">&lt;server&gt;</span>:8890?streamid=read:<span class="u-slug">porch</span></code></td><td><span class="tag warn">untested</span></td></tr>
+        <tr><td>ONVIF</td><td><code>http://<span class="u-host">&lt;server&gt;</span>:<span class="u-port">8081</span>/onvif/device_service</code> (port is 8081 plus the camera number minus one)</td><td><span class="tag warn">untested with a real NVR</span></td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="wrap">
+    <h2>Limits worth knowing</h2>
+    <p class="sub">Honest about what it can't do, so you don't find out the hard way.</p>
+    <div class="grid">
+      <div class="card"><h3>Not 24/7 recording</h3>
+        <p>Blink battery cameras only stream during a live view. Use motion-triggered or on-demand recording in your NVR.</p></div>
+      <div class="card"><h3>60-second sessions</h3>
+        <p>A live view ends after the configured session limit (default 60 s), and the next viewer starts a new one. One live view per camera at a time.</p></div>
+      <div class="card"><h3>No events, PTZ or snapshots</h3>
+        <p>ONVIF here covers discovery and the stream address only. It does not replace the Blink app's alerts.</p></div>
+      <div class="card"><h3>Web UI is basic</h3>
+        <p>It edits settings only. Blink login still happens in the terminal. It uses plain HTTP, so keep it on your LAN or behind a tunnel, and saving restarts the services, ending any live view. The page and saving are tested; the restart units have not been run on real hardware yet.</p></div>
+    </div>
+    <div class="notice" style="margin-top:18px">
+      <b>Disclaimer.</b> This project is not affiliated with or endorsed by Blink or Amazon. It relies on Blink's unofficial, undocumented
+      protocol, which can change or break without notice, and using it may conflict with Blink's terms of service. Use it at your own risk,
+      and never share your password or saved session files.
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>MIT licensed &middot; includes third-party MIT code (see NOTICE.md in the repository)</span>
+    <span><a href="https://github.com/zultra0/blink2rtsp">github.com/zultra0/blink2rtsp</a></span>
+  </div>
+</footer>
+
+<script>
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var pre = btn.closest('.term').querySelector('pre');
+      var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(pre.innerText).then(done, function () {});
+      }
+    });
+  });
+
+  (function () {
+    // Same rule as the program: lower-case, runs of non-letters/digits become one "_", trimmed, empty -> "camera".
+    function slugify(name) {
+      var out = '', sep = false, lowered = name.trim().toLowerCase();
+      for (var ch of lowered) {
+        if (/[\p{L}\p{N}]/u.test(ch)) { out += ch; sep = false; }
+        else if (!sep) { out += '_'; sep = true; }
+      }
+      out = out.replace(/^_+|_+$/g, '');
+      return out || 'camera';
+    }
+    var nameEl = document.getElementById('cam-name'), hostEl = document.getElementById('cam-host'),
+        numEl = document.getElementById('cam-num'), slugEl = document.getElementById('cam-slug');
+    function setAll(sel, text) { document.querySelectorAll(sel).forEach(function (e) { e.textContent = text; }); }
+    function update() {
+      var slug = slugify(nameEl.value);
+      var host = hostEl.value.trim() || '<server>';
+      var n = Math.max(1, parseInt(numEl.value, 10) || 1);
+      slugEl.textContent = slug;
+      setAll('.u-slug', slug);
+      setAll('.u-host', host);
+      setAll('.u-port', String(8081 + n - 1));
+    }
+    [nameEl, hostEl, numEl].forEach(function (e) { e.addEventListener('input', update); });
+    update();
+  })();
+</script>
+</body>
+</html>
